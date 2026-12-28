@@ -751,7 +751,7 @@ Early Rewards, about 50F more (capped at 5 billion, unlocked over 12 months afte
 used repeatedly in one market: exiting the losing side in full and buying it again leaves each exit penalty
 (F × ln 2 when both sides hold F) in the profit pool together with its reservation (5.3), so the minting grows
 with the number of rounds at about the same fee cost per token, and nothing limits the rounds other than the
-shared caps. $UNRIG is also voting power
+shared caps (reported through the bug bounty program in December 2026 by oni). $UNRIG is also voting power
 in Community Sovereign Voting. Promoter registration is free and permissionless; a buyer's own address as promoter
 counts as no promoter, but a second wallet registered as promoter is not stopped. A creator who uses its own
 address as promoter is accounted normally: shares only move between the creator's two addresses, the creator's
@@ -1247,6 +1247,25 @@ emits an event for unknown assertions). Whether the identifier is whitelisted ca
 the time of the pre-release mainnet-fork check, `ASSERT_TRUTH2` was whitelisted and OOv3's default `ASSERT_TRUTH`
 was not.
 
+OOv3 keeps its own record of the identifiers it has accepted, and that record changes only when someone calls
+OOv3's `syncUmaParams`. If UMA governance removes the identifier from the whitelist, OOv3 therefore goes on
+accepting assertions with it until that call is made, while the DVM refuses the request that a dispute needs, so
+`disputeAssertion` reverts. An assertion that is pending at the removal, or that is made after it and before that
+call, cannot be disputed and is settled as true after liveness; this protocol then applies it like any other UMA
+result (3.2). Once `syncUmaParams` has been called for the identifier, new requests revert. Measured on a mainnet
+fork against UMA's contracts in December 2026, with the whitelist's owner removing `ASSERT_TRUTH2`: an assertion
+made before the removal and one made after it could not be disputed ("Unsupported identifier") and both settled as
+true after 12 hours; after `syncUmaParams`, a new assertion reverted.
+
+The same record holds the DVM's address, the bond currency's whitelist status and its final fee, and the same
+measurement gave the following. After UMA's voting contract was marked as migrated, disputes reverted ("Contract
+migrated") for a pending assertion and for a new one, and the pending assertion settled as true after 12 hours;
+once UMA's Finder pointed at a new voting contract and `syncUmaParams` had been called, the pending assertion
+could be disputed again. After WETH was removed from the collateral whitelist, assertions were still accepted and
+could be disputed until `syncUmaParams` was called; from then on requests reverted ("Unsupported currency") while
+the minimum bond still read above zero. After a change of the final fee, the minimum bond that OOv3 reports, which
+is what the adapter reads, changed only at that call.
+
 **Rationale.** WP Ch.4: the requester posts an arbitration bond as UMA requires, returned if correct and forfeited
 if overturned, and the funds never pass through Unrig's pools. The bond is UMA's current minimum and cannot be
 overpaid. A reverting callback would lock the bond on UMA's side and make a wrong assertion impossible to dispute,
@@ -1255,9 +1274,12 @@ one, too little gas could be swallowed as "delivered" and a result could be lost
 
 **Impact.** UMA requesters pay ETH at the current minimum and get WETH back. If UMA governance removes WETH or the
 identifier, the UMA path of the version stops working for all markets, which then rely on local reporting or the
-vote. Local reporting and the vote do not depend on UMA; front ends can read the minimum bond; settlement on OOv3
-cannot be blocked by this protocol. At deployment the minimum bond must be above zero and the identifier
-whitelisted (checked once).
+vote. For the identifier this holds only from the `syncUmaParams` call described above: until then, and for
+assertions already pending, a wrong assertion in a market that is not yet locked cannot be disputed and locks it
+(3.2); markets already locked are not affected. The same holds while UMA's voting contract is migrated and OOv3's
+record has not been refreshed, except that a pending assertion can be disputed again once it has. Local reporting
+and the vote do not depend on UMA; front ends can read the minimum bond; settlement on OOv3 cannot be blocked by
+this protocol. At deployment the minimum bond must be above zero and the identifier whitelisted (checked once).
 
 ### 3.6 UMA assertions include the full market text: request gas grows with text length
 
@@ -1280,7 +1302,7 @@ mention them; they are read with `brief(mid)` for the market id that the asserti
 refers to its own expiry without stating a time, or states a time that differs from `endTime`, the text in the
 assertion alone does not give the time that decides the answer, and two markets with the same text and different
 `endTime` produce assertions that differ only in the market id. This was reported through the bug bounty program
-in December 2026.
+in December 2026 by koyop.
 
 **Rationale.** With the full text in the assertion, UMA voters need not look elsewhere; with only a hash, if such
 assertions were systematically resolved false, every assertion would become a positive-expectation target for
@@ -1535,6 +1557,11 @@ then counts for that market, whose creator receives the creator's fee share and 
 creator's own market receives nothing from that buy-in. A sender who reads the id from the creation receipt, or a
 contract that creates and buys in one transaction with the id that `createMarket` returns, is not exposed.
 
+The market that takes the id need not be a copy. Its text, the order of its options and its times can differ, and
+the buy-in then holds the option with the index it names in that market, under that market's times and result.
+If that market's `endTime` falls shortly after the buy-in is included (4.8), the position cannot be exited, and
+it is paid or lost by that market's result, which its creator is the first to report (2.1).
+
 **Rationale.** WP Ch.1 fixes penalty pricing at "this moment". An optional floor on the exit side lets the user
 reject a changed price without changing the formula. On the buy side the time increment within a block is zero and
 the entry reading locked at entry cannot be changed by others, so a floor would have nothing to protect there. The
@@ -1544,7 +1571,8 @@ path independence for one person splitting an exit, not equal cost for different
 block; removing the difference would require changing the formula.
 
 **Impact.** Early exiters, especially with `minNet` 0, and later exiters in the same block. Front ends set
-`minNet` to the quoted net payout by default; penalties round up, so splitting does not pay.
+`minNet` to the quoted net payout by default; penalties round up, so splitting does not pay. A buy-in sent for an
+id before that market exists can lose its principal in whatever market takes the id.
 
 ### 4.4 Local reporting is first come, first served: racing for the report at hour 12, colliding challenges and copied reports
 
@@ -1654,6 +1682,15 @@ canceled. If `endTime` is before the outcome can be known, the exclusive period,
 vote may finish before the result exists; if it is after the event, buy-ins stay open after the result is known.
 From `endTime` buy-ins and exits close and the creator can report. A market can last decades, with the 100 bond
 and all buy-ins locked until resolution (the 50 fee goes to the treasury at creation).
+
+`Outcome` and `SovereignVoting` read the clock as a 40-bit value and store deadlines in 40 bits, so the timeline
+does not work as described for a market whose `endTime` lies within 168 hours of 2^40 seconds (about the year
+36,800). Measured with `endTime` = 2^40 − 5: a creator report in the block at `endTime` locks in the same second
+and cannot be challenged; with no report in that block, reports revert from the next block (past 2^40), and 200
+hours later the market is still unresolved and cannot be settled. Before `endTime` such a market is open like any
+other and positions can be exited. An `endTime` above 2^40 − 1 cannot be passed (the creation call reverts). For
+the markets described in this paragraph the timeline of WP Ch.4, including the 12-hour verification window, is not
+followed.
 
 **Rationale.** Buy-in close, exit close and event expiry are the same moment; requiring `endTime` after opening
 guarantees a trading period. The whitepaper sets no duration limit, so none is imposed. WP Ch.1 handles late money
@@ -2093,7 +2130,10 @@ hard cap is 5e28). `SovereignVoting` vote counts, commit amounts and per-period 
 shares in the settlement record (traders, creator, promoter) are 96 bits; each market's Early Rewards amount,
 $UNRIG credited and paid are 96 bits each. Cumulative totals in `EarlyRewards` and the Ecosystem Fund are 128 bits.
 The minter ledger's minted and total held are 128 bits, a single minter's holding 184 bits. At most 30 boost keys
-are active at once, for a multiplier of at most 2,971.
+are active at once, for a multiplier of at most 2,971. The contracts that keep time (resolution, the vote, the
+staking ledgers, the minter ledger and Early Rewards) read the block time into 40 bits without a check; their
+behavior from 2^40 seconds on (about the year 36,800) has not been analyzed beyond the case in 4.8, and the
+version is not expected to work then.
 
 **Rationale.** Widths follow supply or economic cost. The limit of 30 boost keys is the limit of whole-day buckets,
 not of correct votes, from which the multiplier bound 1 + 99 × 30 follows.
